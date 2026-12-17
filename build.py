@@ -11,7 +11,7 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-CORE = Path(os.environ.get('LITHE_CORE_RUST_DIR', ROOT.parents[3] / 'Lithe-core-rust')).resolve()
+CORE = Path(os.environ.get('LITHE_CORE_RUST_DIR', ROOT.parent / 'core')).resolve()
 LOCK = json.loads((ROOT / 'core.lock.json').read_text())
 REV = LOCK['commit']
 SDK = 'shared/plugins/sdk/go'
@@ -49,6 +49,15 @@ def build(work, check):
     def go(*args):
         subprocess.run(['go', *args], cwd=work, env=env, timeout=90, check=True)
 
+    # jsontext is experimental in Go 1.26; newer vet requires a 1.27
+    # language directive. Adjust only temporary module metadata, not sources.
+    toolchain = subprocess.check_output(['go', 'env', 'GOVERSION'], cwd=work, env=env, text=True, timeout=10)
+    if toolchain.startswith('go1.26.'):
+        env['GOEXPERIMENT'] = 'jsonv2'
+        go('mod', 'edit', '-go=1.26.0', work / SDK / 'go.mod')
+    else:
+        go('mod', 'edit', '-go=1.27.0')
+        go('mod', 'edit', '-go=1.27.0', work / SDK / 'go.mod')
     go('mod', 'edit', '-replace=github.com/Lithe-IDEA/Lithe-core-rust/' + SDK + '=./' + SDK)
     if check:
         go('test', '-count=1', '-timeout=15s', './...')

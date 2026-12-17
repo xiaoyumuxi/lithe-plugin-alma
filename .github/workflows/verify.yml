@@ -1,14 +1,91 @@
-name: Verify Alma Agent
-on: workflow_dispatch
+name: Verify and prerelease Alma Agent
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
-  macos:
-    runs-on: [self-hosted, macOS, ARM64, lithe]
-    timeout-minutes: 6
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Verify locked SDK, synthetic SQLite and packaged backend
+        with:
+          path: plugin
+          persist-credentials: false
+      - name: Check platform, SDK lock and release metadata
+        id: metadata
+        working-directory: plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          commit=$(jq -er '.commit | select(test("^[0-9a-f]{40}$"))' core.lock.json)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if [[ $GITHUB_REF == refs/tags/* ]]; then
+            version=$(jq -er '.version' plugin.json)
+            if ! [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || [[ $GITHUB_REF_NAME != "v$version" ]]; then
+              echo 'Expected a plain vMAJOR.MINOR.PATCH tag matching plugin.json' >&2
+              exit 1
+            fi
+            notes="docs/releases/$GITHUB_REF_NAME.md"
+            grep -qx '## 中文' "$notes"
+            grep -qx '## English' "$notes"
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Lithe-IDEA/Lithe-core-rust
+          ref: ${{ steps.metadata.outputs.commit }}
+          path: locked-core
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Test synthetic SQLite fixtures and packaged backend
+        working-directory: plugin
+        env:
+          LITHE_CORE_RUST_DIR: ${{ github.workspace }}/locked-core
         run: python3 -B build.py --test
-      - name: Exercise prebuilt local Core and matching contract
-        run: python3 -B tests/integration.py --core-lib "$LITHE_CORE_LIB" --contract "$LITHE_PLUGIN_CONTRACT_DIR"
+      - name: Prepare tested ZIP and checksum
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          mkdir release
+          zip="alma-agent-${GITHUB_REF_NAME#v}-darwin-arm64.zip"
+          cp "$zip" "plugin/docs/releases/$GITHUB_REF_NAME.md" release/
+          cd release
+          shasum -a 256 "$zip" > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: prerelease
+          path: release/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: macos-15
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: prerelease
+      - name: Publish tested package as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shasum -a 256 -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --prerelease --title "Alma Agent $GITHUB_REF_NAME" \
+            --notes-file "$GITHUB_REF_NAME.md" \
+            "alma-agent-${GITHUB_REF_NAME#v}-darwin-arm64.zip" SHA256SUMS

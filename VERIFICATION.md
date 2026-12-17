@@ -1,12 +1,12 @@
-# Alma Agent v0.3.0 · 本地验证记录（2026-12-17）
+# Alma Agent v0.0.1 · 本地验证记录
 
-独立 Git 仓库 `agent-v2`，仅本地测试。ID `local.yaoyao.alma-agent`；schema、pluginAPI、agents、backend、toolDefinitions 均为 0；`onAgent:alma` 按需激活。程序、三项权限用途、构建资源、离线复用及双语说明见 `README.md`，清单见 `plugin.json`。未修改宿主和 Core，未提交 PR。需要 Core 另行支持通用 API-45 `sessionSources.convert` + `paged: true` 及相应授权、缓存与读取路由。
+独立 Git 仓库 `agent-v2`，预发布验证。ID `local.yaoyao.alma-agent`；schema、pluginAPI、agents、backend、toolDefinitions 均为 0；`onAgent:alma` 按需激活。程序、三项权限用途、构建资源、离线复用及双语说明见 `README.md`，清单见 `plugin.json`。未修改宿主和 Core，未提交 PR。需要 Core 另行支持通用 API-45 `sessionSources.convert` + `paged: true` 及相应授权、缓存与读取路由。
 
 ## 版本和验证边界
 
 - 宿主固定修订、基准契约及官方 Go SDK v0.1.0 源码：`acc740c703dc9c1013c50bffaca282281a6bac3e`（树校验见 `core.lock.json`）。SDK 普通函数 `maxResultBytes = 1 << 20`，插件要求严格小于该值。固定版 schema 实测拒绝 `convert` 和 `paged`；未修改或放宽校验。ZIP 中清单通过本地分页草案 `../core/shared/plugins/contract/v1/plugin-manifest.schema.json` 的 Draft 2020-12 验证，schema SHA-256 `93fcefc0909c59044187774de7cf386e9ec67b1bd6d5bc43ff48c896b0d5f8b2`。本地 Core 安装审查已通过，不代表已发布。
-- `python3 -B build.py --test`、`gofmt -l`、Go 单测、`go vet`、`go test -race`、`codesign --verify`、合成 SDK 进程测试通过。重复构建 `alma-agent-0.3.0-darwin-arm64.zip` SHA-256 一致：`f5c690c72adc1d4b019227edbbbb322deeb0ef76c47b0529c71c3a0b6ddcaae2`。ZIP 完整性和清单与源码一致性通过。
-- 仅使用合成 SQLite。真实 Core `bd4a84a43c8aac1362cd00db889a55d8adc21219` 与安装包通过 `tests/integration.py` C ABI 联调。未读取真实库，未运行桌面或 Alma CLI。该脚本要求一个线程 6000 条、`readBytes > 1 MiB`，重复同步 `filesRead=0`；校验中间行等长更正、重复刷新、单条删除、失败保留及整文件删除至零。手动 CI `.github/workflows/verify.yml` 需预置 SDK Git 仓库、`LITHE_CORE_LIB` 和 `LITHE_PLUGIN_CONTRACT_DIR`，未远程执行。
+- Go 1.26.4：`python3 -B build.py --test`、Go 单测、`go vet`、`codesign --verify` 和合成 SDK 进程测试通过。本地 ZIP 校验值不代表 GitHub 构建，发布包以随附的 `SHA256SUMS` 为准。
+- 仅使用合成 SQLite。真实 Core `bd4a84a43c8aac1362cd00db889a55d8adc21219` 与安装包通过 `tests/integration.py` C ABI 联调。未读取真实库，未运行桌面或 Alma CLI。该脚本要求一个线程 6000 条、`readBytes > 1 MiB`，重复同步 `filesRead=0`；校验中间行等长更正、重复刷新、单条删除、失败保留及整文件删除至零。GitHub 托管验证仅使用锁定的 SDK 和合成数据，不运行本地 Core 联调。
 - 本机仅 macOS arm64。Linux、Windows 和 Intel Mac 均未支持或验证。主机测试稳定性扫描器不覆盖独立插件；插件测试自己设置子进程、RPC 和 Go 测试超时并回收进程。
 
 ## 功能矩阵 · macOS arm64

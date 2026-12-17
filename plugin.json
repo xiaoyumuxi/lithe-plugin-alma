@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "local.yaoyao.alma-agent",
   "displayName": "Alma",
-  "version": "0.3.0",
+  "version": "0.0.1",
   "pluginAPIVersion": 0,
   "requires": { "agents": 0, "backend": 0, "toolDefinitions": 0 },
   "requiresTools": ["local.yaoyao.alma-agent:alma"],

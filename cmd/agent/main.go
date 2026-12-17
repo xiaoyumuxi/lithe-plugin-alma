@@ -134,7 +134,7 @@ func invoke(params json.RawMessage, call *lithe.Context) (any, error) {
 }
 
 func main() {
-	backend := lithe.NewBackend("alma-agent").Version("0.3.0")
+	backend := lithe.NewBackend("alma-agent").Version("0.0.1")
 	for _, name := range []string{"alma.sessions.convert", "alma.sessions.scan", "alma.sessions.read"} {
 		if backend.Function(name, invoke) != nil {
 			os.Exit(1)

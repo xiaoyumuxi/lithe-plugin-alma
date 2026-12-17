@@ -75,7 +75,7 @@ def install(core, root, schema):
     assert source['paged'] is True and source['convert'] == 'alma.sessions.convert'
     caps = {name: [0] for name in ['agents', 'backend', 'toolDefinitions']}
     review = core('plugins.marketplace.installReview', manifest=manifest, hostCapabilities=caps,
-                  expectedID=PID, expectedVersion='0.3.0')
+                  expectedID=PID, expectedVersion='0.0.1')
     assert review['status'] == 'ok', review
     facts = review['review']
     assert set(facts['permissions']) == {'agents.run', 'agents.sessions.read', 'backend.launch'}
@@ -234,12 +234,12 @@ def verify(work, args):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Test a prebuilt local Core against the 0.3.0 plugin ZIP')
+    parser = argparse.ArgumentParser(description='Test a prebuilt local Core against the 0.0.1 plugin ZIP')
     parser.add_argument('--core-lib', type=Path, required=True, help='liblithe_core.a')
     parser.add_argument('--contract', type=Path, required=True, help='local shared/plugins/contract/v1 directory')
     parser.add_argument('--include', type=Path, help='directory containing lithe_core.h')
     parser.add_argument('--native-libs', type=Path, help='optional native-static-libs.txt')
-    parser.add_argument('--plugin', type=Path, default=ROOT.parent / 'alma-agent-0.3.0-darwin-arm64.zip')
+    parser.add_argument('--plugin', type=Path, default=ROOT.parent / 'alma-agent-0.0.1-darwin-arm64.zip')
     args = parser.parse_args()
     args.contract = args.contract.resolve(strict=True)
     if args.include is None:

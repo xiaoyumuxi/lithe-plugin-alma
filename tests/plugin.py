@@ -68,7 +68,7 @@ def backend(root, home, locale='en-US'):
     try:
         caps = {name: {'versions': [0]} for name in ['litheFunctions', 'litheLogging']}
         reply, events = request('initialize', dict(locale=locale, capabilities={'experimental': caps}))
-        assert not events and reply['result']['serverInfo']['version'] == '0.3.0'
+        assert not events and reply['result']['serverInfo']['version'] == '0.0.1'
         negotiated = reply['result']['capabilities']['experimental']
         assert negotiated['litheLogging']['version'] == 0
         assert {f['id'] for f in negotiated['litheFunctions']['functions']} == {
@@ -162,7 +162,7 @@ def verify(work, archive):
     unpack(archive, root)
     before = digest(root)
     manifest = json.loads((root / 'plugin.json').read_bytes())
-    assert manifest['id'] == PID and manifest['version'] == '0.3.0'
+    assert manifest['id'] == PID and manifest['version'] == '0.0.1'
     agent, = manifest['agents']
     assert agent['id'] == 'alma' and agent['terminal'] == {'arguments': ['tui']}
     source, = agent['sessionSources']

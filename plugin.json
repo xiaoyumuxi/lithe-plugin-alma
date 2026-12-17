@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 0,
+  "id": "local.yaoyao.alma-agent",
+  "displayName": "Alma",
+  "version": "0.2.0",
+  "pluginAPIVersion": 0,
+  "requires": { "agents": 0, "backend": 0, "toolDefinitions": 0 },
+  "requiresTools": ["local.yaoyao.alma-agent:alma"],
+  "vendor": { "id": "local.yaoyao", "displayName": "yaoyao", "signatureRequirement": "none" },
+  "permissions": ["agents.run", "agents.sessions.read", "backend.launch"],
+  "activationEvents": ["onAgent:alma"],
+  "agents": [{
+    "id": "alma",
+    "displayName": "Alma",
+    "tool": "local.yaoyao.alma-agent:alma",
+    "terminal": { "arguments": ["tui"] },
+    "sessionSources": [{
+      "id": "usage",
+      "parserVersion": 1,
+      "roots": ["${userHome}/Library/Application Support/alma"],
+      "include": ["chat_threads.db"],
+      "format": "jsonLines",
+      "convert": "alma.sessions.convert",
+      "scan": "alma.sessions.scan",
+      "read": "alma.sessions.read"
+    }]
+  }],
+  "toolDefinitions": [{
+    "id": "local.yaoyao.alma-agent:alma",
+    "displayName": "Alma CLI",
+    "executableLayouts": [{"path": "bin/alma", "platforms": ["macos"]}],
+    "executables": [
+      {"id": "shell", "kind": "command", "command": "alma"},
+      {"id": "detected", "kind": "toolchain", "scope": "installed"}
+    ],
+    "discovery": [{"root": {"kind": "home"}, "pattern": ".local", "platforms": ["macos"]}],
+    "version": {"arguments": ["--version"], "pattern": "(\\d+(?:\\.\\d+)+)"},
+    "commands": ["alma"],
+    "launch": ["${executable}", "${arguments}"]
+  }],
+  "backend": { "launch": { "kind": "packaged", "path": "bin/alma-agent" } }
+}

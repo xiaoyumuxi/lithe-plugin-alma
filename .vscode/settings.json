@@ -1,0 +1,6 @@
+{
+  "json.schemas": [{
+    "fileMatch": ["/plugin.json"],
+    "url": "../core/shared/plugins/contract/v1/plugin-manifest.schema.json"
+  }]
+}

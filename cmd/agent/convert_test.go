@@ -15,7 +15,7 @@ import (
 
 func source(t *testing.T, path string) []byte {
 	t.Helper()
-	data, err := json.Marshal(object{"agentID": "alma", "sourceID": "usage", "paths": []string{path}})
+	data, err := json.Marshal(object{"agentID": "alma", "sourceID": "usage", "paths": []string{path}, "known": object{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +29,9 @@ func TestSource(t *testing.T) {
 	params := string(source(t, path))
 	for _, invalid := range []string{
 		`{}`, `{"agentID":"alma","sourceID":"usage"}`, `{"agentID":"alma","sourceID":"usage","paths":null}`,
-		`{"agentID":"alma","sourceID":"usage","paths":[{"path":"x"}]}`,
+		`{"agentID":"alma","sourceID":"usage","paths":[],"known":{},"known":{}}`,
+		`{"agentID":"alma","sourceID":"usage","paths":[],"known":{"bad.jsonl":null}}`,
+		`{"agentID":"alma","sourceID":"usage","paths":[{"path":"x"}],"known":{}}`,
 		strings.Replace(params, "agentID", "agentId", 1), strings.Replace(params, "alma", "other", 1),
 		strings.Replace(params, "usage", "other", 1), strings.Replace(params, "{", `{"extra":1,`, 1),
 		strings.Replace(params, "]", `,"other"]`, 1), string(source(t, databaseName)),
@@ -41,7 +43,7 @@ func TestSource(t *testing.T) {
 			t.Fatalf("accepted invalid params: %s (%v)", invalid, err)
 		}
 	}
-	result, err := convertSource(t.Context(), []byte(`{"agentID":"alma","sourceID":"usage","paths":[]}`))
+	result, err := convertSource(t.Context(), []byte(`{"agentID":"alma","sourceID":"usage","paths":[],"known":{}}`))
 	if err != nil || result.Files == nil || len(result.Files) != 0 {
 		t.Fatalf("empty discovery: %+v %v", result, err)
 	}
@@ -106,8 +108,12 @@ func TestSnapshot(t *testing.T) {
 		b: {{Session: b, Key: a, Time: 1}},
 		a: {{Session: a, Key: b, Time: 2}, {Session: a, Key: a, Time: 2}, {Session: a, Key: b, Time: 1}},
 	}
-	out, err := render(t.Context(), rows)
-	if err != nil || len(out.Files) != 2 || out.Files[0].Name != "alma-"+a+".jsonl" || out.Files[1].Name != "alma-"+b+".jsonl" {
+	batch, _, err := render(t.Context(), rows, nil, nil)
+	if err != nil || len(batch) != 1 {
+		t.Fatalf("small snapshot: %v", err)
+	}
+	out := batch[0]
+	if len(out.Files) != 2 || out.Files[0].Name != "alma-"+a+".jsonl" || out.Files[1].Name != "alma-"+b+".jsonl" {
 		t.Fatalf("unexpected files: %+v %v", out, err)
 	}
 	file := out.Files[0]
@@ -137,10 +143,11 @@ func TestAggregateLimitIncludesEscaping(t *testing.T) {
 	}
 	var raw, wire int
 	for id, group := range rows {
-		result, err := render(t.Context(), snapshot{id: group})
-		if err != nil {
-			t.Fatal(err)
+		batch, _, err := render(t.Context(), snapshot{id: group}, nil, nil)
+		if err != nil || len(batch) != 1 {
+			t.Fatalf("expected one page: %v", err)
 		}
+		result := batch[0]
 		data, err := json.Marshal(result.Files[0])
 		if err != nil {
 			t.Fatal(err)
@@ -151,7 +158,15 @@ func TestAggregateLimitIncludesEscaping(t *testing.T) {
 	if raw >= maxResultBytes || wire <= maxResultBytes {
 		t.Fatalf("invalid size fixture raw=%d wire=%d", raw, wire)
 	}
-	if result, err := render(t.Context(), rows); err != errLimit || len(result.Files) != 0 {
-		t.Fatal("expected atomic rejection of oversized wire response")
+	batch, _, err := render(t.Context(), rows, nil, nil)
+	if err != nil || len(batch) != 2 {
+		t.Fatalf("escaped data must span two pages: %v", err)
+	}
+	for _, page := range batch {
+		page.NextCursor = strings.Repeat("a", 64)
+		data, err := json.Marshal(page)
+		if err != nil || len(data) >= 1<<20 || len(page.Files) != 1 {
+			t.Fatal("oversized or incomplete page")
+		}
 	}
 }

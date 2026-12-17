@@ -71,9 +71,11 @@ def runtime(work, home, args):
 def install(core, root, schema):
     manifest = json.loads((root / 'plugin.json').read_text())
     jsonschema.Draft202012Validator(json.loads(schema.read_bytes())).validate(manifest)
+    source, = manifest['agents'][0]['sessionSources']
+    assert source['paged'] is True and source['convert'] == 'alma.sessions.convert'
     caps = {name: [0] for name in ['agents', 'backend', 'toolDefinitions']}
     review = core('plugins.marketplace.installReview', manifest=manifest, hostCapabilities=caps,
-                  expectedID=PID, expectedVersion='0.2.0')
+                  expectedID=PID, expectedVersion='0.3.0')
     assert review['status'] == 'ok', review
     facts = review['review']
     assert set(facts['permissions']) == {'agents.run', 'agents.sessions.read', 'backend.launch'}
@@ -188,17 +190,22 @@ def verify(work, args):
             db.commit()
             check([], 0, 0)
             assert not core('agentSessions.list', titles=True)['sessions']
-            # Same model, timestamp and usage, different ledger IDs. Force multiple chunks.
+            # One session larger than a convert response, even before JSON escaping.
             db.executemany('INSERT INTO usage_records VALUES(?, ?, ?, ?, NULL,10,1,0,0,0)',
-                           [(str(i), 'PRIVATE1', '2025-03-02T00:00:00Z', 'm') for i in range(2500)])
+                           [(str(i), 'PRIVATE1', '2025-03-02T00:00:00Z', 'm') for i in range(6000)])
             db.commit()
-            check([25000, 2500, 0, 0, 0, 0], 2500, 1)
+            check([60000, 6000, 0, 0, 0, 0], 6000, 1)
             session, = core('agentSessions.list', titles=True)['sessions']
-            assert session['readBytes'] > 512 * 1024
-            middle = sorted(range(2500), key=lambda i: hashlib.sha256(b'usage_records\0' + str(i).encode()).digest())[1199]
+            assert session['readBytes'] > 1 << 20, session['readBytes']
+            check([60000, 6000, 0, 0, 0, 0], 6000, 0)
+            middle = sorted(range(6000), key=lambda i: hashlib.sha256(b'usage_records\0' + str(i).encode()).digest())[3000]
             db.execute('UPDATE usage_records SET input_tokens=11 WHERE id=?', (str(middle),))
             db.commit()
-            check([25001, 2500, 0, 0, 0, 0], 2500, 1)
+            check([60001, 6000, 0, 0, 0, 0], 6000, 1)
+            check([60001, 6000, 0, 0, 0, 0], 6000, 0)
+            db.execute('DELETE FROM usage_records WHERE id=?', (str(middle),))
+            db.commit()
+            check([59990, 5999, 0, 0, 0, 0], 5999, 1)
             events = core('diagnostics.drainCoreEvents')['events']
             assert not [e for e in events if e['event'].startswith('plugins.operation.')], events
             # Two identical failed syncs must each make exactly one conversion attempt.
@@ -220,17 +227,19 @@ def verify(work, args):
             db.execute('DELETE FROM usage_records')
             db.commit()
             check([], 0, 0)
+            assert not core('agentSessions.list', titles=True)['sessions']
+            check([], 0, 0)
     assert before == digest(root) and not (home / '.lithe-alma-usage').exists()
     print('Installed package unchanged; Core sync passed')
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Test a prebuilt local Core against the 0.2.0 plugin ZIP')
+    parser = argparse.ArgumentParser(description='Test a prebuilt local Core against the 0.3.0 plugin ZIP')
     parser.add_argument('--core-lib', type=Path, required=True, help='liblithe_core.a')
     parser.add_argument('--contract', type=Path, required=True, help='local shared/plugins/contract/v1 directory')
     parser.add_argument('--include', type=Path, help='directory containing lithe_core.h')
     parser.add_argument('--native-libs', type=Path, help='optional native-static-libs.txt')
-    parser.add_argument('--plugin', type=Path, default=ROOT.parent / 'alma-agent-0.2.0-darwin-arm64.zip')
+    parser.add_argument('--plugin', type=Path, default=ROOT.parent / 'alma-agent-0.3.0-darwin-arm64.zip')
     args = parser.parse_args()
     args.contract = args.contract.resolve(strict=True)
     if args.include is None:

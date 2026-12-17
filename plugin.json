@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "local.yaoyao.alma-agent",
   "displayName": "Alma",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "pluginAPIVersion": 0,
   "requires": { "agents": 0, "backend": 0, "toolDefinitions": 0 },
   "requiresTools": ["local.yaoyao.alma-agent:alma"],
@@ -20,6 +20,7 @@
       "roots": ["${userHome}/Library/Application Support/alma"],
       "include": ["chat_threads.db"],
       "format": "jsonLines",
+      "paged": true,
       "convert": "alma.sessions.convert",
       "scan": "alma.sessions.scan",
       "read": "alma.sessions.read"

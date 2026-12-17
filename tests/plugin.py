@@ -40,7 +40,7 @@ def backend(root, home, locale='en-US'):
                 header = p.stdout.readline()
                 assert header.startswith(b'Content-Length: '), header
                 size = int(header.split(b':')[1])
-                assert size < (2 << 20) and p.stdout.readline() == b'\r\n'
+                assert size < (1 << 20) and p.stdout.readline() == b'\r\n', size
                 reply = json.loads(p.stdout.read(size))
                 if reply.get('method') == 'lithe/log':
                     events.append(reply['params'])
@@ -68,7 +68,7 @@ def backend(root, home, locale='en-US'):
     try:
         caps = {name: {'versions': [0]} for name in ['litheFunctions', 'litheLogging']}
         reply, events = request('initialize', dict(locale=locale, capabilities={'experimental': caps}))
-        assert not events and reply['result']['serverInfo']['version'] == '0.2.0'
+        assert not events and reply['result']['serverInfo']['version'] == '0.3.0'
         negotiated = reply['result']['capabilities']['experimental']
         assert negotiated['litheLogging']['version'] == 0
         assert {f['id'] for f in negotiated['litheFunctions']['functions']} == {
@@ -110,31 +110,78 @@ def check_files(invoke, files):
                      'n': dict(input=10, output=4, cacheRead=2, cacheWrite5m=0, reasoning=1)}
 
 
+def large_snapshot(invoke, db, params, home, after_first=None):
+    request = params
+    cursors, parts, sizes = set(), [], []
+    name = 'alma-' + hashlib.sha256(b'thread\0PRIVATE1').hexdigest() + '.jsonl'
+    for page in range(256):
+        before = digest(home)
+        reply = invoke('convert', request)
+        assert digest(home) == before
+        size = len(json.dumps(reply, separators=(',', ':')).encode())
+        assert size < 1 << 20
+        sizes.append(size)
+        part, = reply['files']
+        assert part['name'] == name and part['content'].endswith('\n') and '\r' not in part['content']
+        parts.append(part['content'])
+        if page:
+            invoke('convert', request, 'alma.invalidCursor')  # replay, including the final page
+        if 'nextCursor' not in reply:
+            assert set(reply) == {'files'} and set(part) == {'name', 'content'}
+            break
+        assert set(reply) == {'files', 'nextCursor'}
+        assert set(part) == {'name', 'content', 'more'} and part['more'] is True
+        cursor = reply['nextCursor']
+        assert cursor.isascii() and 0 < len(cursor) <= 128 and cursor not in cursors
+        cursors.add(cursor)
+        request = dict(BASE, paths=params['paths'], cursor=cursor)
+        if not page:
+            for bad in [dict(request, sourceID='other'), dict(request, agentID='other'),
+                        dict(request, paths=['other']), dict(request, known={})]:
+                invoke('convert', bad, 'alma.invalidSource')
+            for bad in ['', None, '非', 'x'*129, '0'*64]:
+                invoke('convert', dict(request, cursor=bad), 'alma.invalidCursor')
+            invoke('convert', dict(request, paths=[]), 'alma.invalidCursor')
+            if after_first:
+                after_first(db)
+    else:
+        raise AssertionError('more than 256 pages')
+    data = ''.join(parts).encode()
+    assert 1 << 20 < len(data) <= 8 << 20 and len(parts) > 1
+    head, body = data.split(b'\n', 1)
+    assert json.loads(head)['almaUsageV1'] == hashlib.sha256(body).hexdigest()
+    rows = [json.loads(line) for line in body.splitlines()]
+    assert len(rows) == len({row['key'] for row in rows}) == 6000
+    assert [row['key'] for row in rows] == sorted(row['key'] for row in rows)
+    print('Single thread:', len(rows), 'rows,', len(data), 'bytes; page sizes:', sizes)
+    return {name: hashlib.sha256(data).hexdigest()}, sum(row['tokens']['input'] for row in rows)
+
+
 def verify(work, archive):
     root, home = work / 'installed', work / '隔离 HOME #?%'
     unpack(archive, root)
     before = digest(root)
     manifest = json.loads((root / 'plugin.json').read_bytes())
-    assert manifest['id'] == PID and manifest['version'] == '0.2.0'
+    assert manifest['id'] == PID and manifest['version'] == '0.3.0'
     agent, = manifest['agents']
     assert agent['id'] == 'alma' and agent['terminal'] == {'arguments': ['tui']}
     source, = agent['sessionSources']
     assert source == dict(id='usage', parserVersion=1, format='jsonLines',
                           roots=['${userHome}/Library/Application Support/alma'], include=['chat_threads.db'],
-                          convert='alma.sessions.convert', scan='alma.sessions.scan', read='alma.sessions.read')
+                          paged=True, convert='alma.sessions.convert', scan='alma.sessions.scan', read='alma.sessions.read')
     path = home / DATABASE
     path.parent.mkdir(parents=True)
-    params = dict(BASE, paths=[str(path)])
+    params = dict(BASE, paths=[str(path)], known={})
     with backend(root, home) as invoke:
-        def convert(failure=None):
+        def convert(failure=None, known=None):
             start = digest(home)
-            result = invoke('convert', params, failure)
+            result = invoke('convert', dict(params, known=known or {}), failure)
             assert digest(home) == start, 'database, sidecar or HOME changed'
             if not failure:
                 assert set(result) == {'files'}
                 return result['files']
 
-        assert invoke('convert', dict(BASE, paths=[])) == {'files': []}
+        assert invoke('convert', dict(BASE, paths=[], known={})) == {'files': []}
         convert('alma.invalidSource')
         with closing(sqlite3.connect(path, timeout=1)) as db:
             seed(db)
@@ -143,7 +190,18 @@ def verify(work, archive):
             check_files(invoke, files)
             assert files == convert()
             invoke('convert', params, 'alma.invalidSource', caller={'pluginID': 'local.other'})
-            for bad in [dict(params, agentID='other'), dict(params, sourceID='other'),
+            known = {f['name']: hashlib.sha256(f['content'].encode()).hexdigest() for f in files}
+            assert convert(known=known) == [dict(name=name, unchanged=True) for name in known]
+            # A partial known set may not suppress the other file. A header
+            # digest hashes only the body, not the entire UTF-8 content.
+            first, second = files
+            assert convert(known={first['name']: known[first['name']]}) == [
+                dict(name=first['name'], unchanged=True), second]
+            body_hash = json.loads(first['content'].split('\n', 1)[0])['almaUsageV1']
+            assert convert(known={first['name']: body_hash}) == files
+            for bad in [dict(BASE, paths=[]), dict(params, known=None), dict(params, known=[]),
+                        dict(params, known={'old.jsonl': 'A'*64}), dict(params, known={'old.jsonl': 'bad'}),
+                        dict(params, agentID='other'), dict(params, sourceID='other'),
                         dict(params, paths=[DATABASE]), dict(params, paths=[str(path), str(path)]),
                         dict(params, paths=[str(path.parent) + '/./chat_threads.db']),
                         dict(params, paths=[str(path) + '-wal']), dict(params, extra=True)]:
@@ -160,21 +218,39 @@ def verify(work, archive):
             db.commit()
             changed = convert()
             assert len(changed) == 2 and sum(a != b for a, b in zip(files, changed)) == 1
+            assert convert(known=known) == [b if a != b else dict(name=b['name'], unchanged=True)
+                                            for a, b in zip(files, changed)]
             db.execute("UPDATE chat_threads SET is_incognito=1 WHERE id='PRIVATE2'")
             db.commit()
-            assert len(convert()) == 1
+            assert convert(known=known) == [f for f in changed if f not in files]
             db.execute('DELETE FROM usage_records')
             db.execute('DROP TABLE aux_usage_records')
             db.commit()
-            assert convert() == []
+            assert convert(known=known) == []
             db.executemany('INSERT INTO usage_records VALUES(?, ?, ?, ?, NULL,10,1,0,0,0)',
-                           [(str(i), 'PRIVATE1', '2025-03-02T00:00:00Z', 'm') for i in range(2500)])
+                           [(str(i), 'PRIVATE1', '2025-03-02T00:00:00Z', 'm') for i in range(6000)])
             db.commit()
-            large, = convert()
-            assert len(large['content']) > 512 * 1024 and large['content'].count('\n') == 2501
-            db.execute('INSERT INTO usage_records SELECT id || "x", thread_id, timestamp, model, NULL,10,1,0,0,0 FROM usage_records')
+
+            def correct_middle(writer):
+                middle = sorted(range(6000), key=lambda i: hashlib.sha256(b'usage_records\0' + str(i).encode()).digest())[3000]
+                writer.execute('UPDATE usage_records SET input_tokens=11 WHERE id=?', (str(middle),))
+                writer.commit()
+
+            old, total = large_snapshot(invoke, db, params, home, correct_middle)
+            assert total == 60000, 'a continuation observed a later WAL commit'
+            current, total = large_snapshot(invoke, db, dict(params, known=old), home)
+            assert total == 60001 and current != old
+            for _ in range(2):
+                reused = convert(known=current)
+                assert reused == [dict(name=next(iter(current)), unchanged=True)]
+            print('Repeated refresh: one unchanged file,', len(json.dumps({'files': reused}, separators=(',', ':'))), 'bytes')
+            db.execute('DELETE FROM usage_records')
             db.commit()
-            convert('alma.snapshotLimit')
+            assert convert(known=current) == []
+            db.executemany('INSERT INTO usage_records VALUES(?, ?, ?, ?, NULL,10,1,0,0,0)',
+                           ((str(i), 'PRIVATE1', '2025-03-02T00:00:00Z', 'm'*120) for i in range(24000)))
+            db.commit()
+            convert('alma.snapshotLimit', known=current)
             db.execute('UPDATE usage_records SET input_tokens=-1')
             db.commit()
             convert('alma.invalidUsage')
@@ -193,7 +269,8 @@ def verify(work, archive):
         invoke('scan', dict(BASE, path='invalid', lines=[]), 'alma.invalidExport')
         invoke('read', dict(BASE, mode='titles', items=[dict(lines=[])]), 'alma.invalidExport')
     with backend(root, home, 'zh-Hans') as invoke:
-        assert '来源' in invoke('convert', dict(BASE, paths=['bad']), 'alma.invalidSource')
+        assert '来源' in invoke('convert', dict(BASE, paths=['bad'], known={}), 'alma.invalidSource')
+        assert '游标' in invoke('convert', dict(BASE, paths=[str(path)], cursor='0'*64), 'alma.invalidCursor')
     assert digest(root) == before and not (home / '.lithe-alma-usage').exists()
     print('SDK ZIP: convert/scan/read, committed WAL, privacy, limits, logs and read-only checks passed')
 

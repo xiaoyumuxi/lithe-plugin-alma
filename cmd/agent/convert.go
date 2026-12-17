@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"maps"
 	"os"
@@ -20,21 +23,31 @@ import (
 
 // The pinned SDK limits the complete serialized function result, not the
 // unescaped sum of JSONL bytes. Never return a truncated replacement snapshot.
-const maxResultBytes = 1 << 20
-const databaseName = "Library/Application Support/alma/chat_threads.db"
+const (
+	maxResultBytes   = 1 << 20
+	maxFileBytes     = 8 << 20
+	maxSnapshotBytes = 16 << 20
+	maxFiles         = 4096
+	maxPages         = 256
+	databaseName     = "Library/Application Support/alma/chat_threads.db"
+)
 
 var (
 	errSource = errors.New("invalid usage source")
-	errLimit  = errors.New("snapshot exceeds SDK limit")
+	errLimit  = errors.New("snapshot exceeds limit")
+	errCursor = errors.New("invalid or expired cursor")
 )
 
 type sessionFile struct {
-	Name    string `json:"name"`
-	Content string `json:"content"`
+	Name      string `json:"name"`
+	Content   string `json:"content,omitempty"`
+	More      bool   `json:"more,omitempty"`
+	Unchanged bool   `json:"unchanged,omitempty"`
 }
 
 type conversion struct {
-	Files []sessionFile `json:"files"`
+	Files      []sessionFile `json:"files"`
+	NextCursor string        `json:"nextCursor,omitempty"`
 }
 
 func convert(params json.RawMessage, call *lithe.Context) (any, error) {
@@ -56,7 +69,9 @@ func convert(params json.RawMessage, call *lithe.Context) (any, error) {
 	case errSource:
 		code, en, zh = "alma.invalidSource", "Check the default Alma session source.", "请检查默认 Alma 会话来源。"
 	case errLimit:
-		code, en, zh = "alma.snapshotLimit", "Alma usage exceeds the 1 MiB response limit. No partial snapshot was returned.", "Alma 用量超过 1 MiB 响应上限，未返回部分快照。"
+		code, en, zh = "alma.snapshotLimit", "Alma usage exceeds the snapshot limits. No partial snapshot was returned.", "Alma 用量超过快照上限，未返回部分快照。"
+	case errCursor:
+		code, en, zh = "alma.invalidCursor", "Invalid or expired Alma cursor. Restart the sync.", "Alma 分页游标无效或已过期，请重新同步。"
 	case errData:
 		code, en, zh = "alma.invalidUsage", "Check Alma usage data before retrying.", "请检查 Alma 用量数据后重试。"
 	}
@@ -70,7 +85,8 @@ func convertSource(ctx context.Context, params json.RawMessage) (conversion, err
 	var fields map[string]json.RawMessage
 	var agent, source string
 	var paths []string
-	if json.Unmarshal(params, &fields) != nil || len(fields) != 3 ||
+	// Reject duplicate fields (including known keys) before decoding to maps.
+	if !jsontext.Value(params).IsValid() || json.Unmarshal(params, &fields) != nil || len(fields) != 4 ||
 		json.Unmarshal(fields["agentID"], &agent) != nil || agent != "alma" ||
 		json.Unmarshal(fields["sourceID"], &source) != nil || source != "usage" ||
 		json.Unmarshal(fields["paths"], &paths) != nil || paths == nil || len(paths) > 1 {
@@ -78,6 +94,22 @@ func convertSource(ctx context.Context, params json.RawMessage) (conversion, err
 	}
 	if err := ctx.Err(); err != nil {
 		return conversion{}, err
+	}
+	var known map[string]string
+	var cursor string
+	if raw, next := fields["cursor"]; next {
+		if json.Unmarshal(raw, &cursor) != nil || !usage.ID.MatchString(cursor) || len(paths) != 1 {
+			return conversion{}, errCursor
+		}
+	} else {
+		if json.Unmarshal(fields["known"], &known) != nil || known == nil || len(known) > maxFiles {
+			return conversion{}, errSource
+		}
+		for name, digest := range known {
+			if !usage.ID.MatchString(digest) || !strings.HasSuffix(name, ".jsonl") || strings.ContainsAny(name, "/\\\x00") {
+				return conversion{}, errSource
+			}
+		}
 	}
 	// An authorized sync may match nothing. Do not discover a path ourselves.
 	if len(paths) == 0 {
@@ -87,6 +119,17 @@ func convertSource(ctx context.Context, params json.RawMessage) (conversion, err
 	if err != nil || !filepath.IsAbs(home) || home == "/" || filepath.Clean(home) != home ||
 		os.Geteuid() == 0 || os.Getuid() != os.Geteuid() || paths[0] != filepath.Join(home, databaseName) {
 		return conversion{}, errSource
+	}
+	if cursor != "" {
+		return pages.resume(paths[0], cursor)
+	}
+	// Bound concurrent SQLite scans and full-snapshot construction. Existing
+	// cursors use a separate lock and need not wait for a new conversion.
+	select {
+	case building <- struct{}{}:
+		defer func() { <-building }()
+	case <-ctx.Done():
+		return conversion{}, ctx.Err()
 	}
 	path := paths[0]
 	// macOS temporary HOME directories can use these two system aliases.
@@ -102,7 +145,7 @@ func convertSource(ctx context.Context, params json.RawMessage) (conversion, err
 	if err != nil {
 		return conversion{}, err
 	}
-	return render(ctx, rows)
+	return pages.start(ctx, paths[0], rows, known)
 }
 
 // Check each component without following links. SQLite also opens with
@@ -147,32 +190,65 @@ func inspect(path string) (os.FileInfo, bool, error) {
 	return main, wal, nil
 }
 
-func render(ctx context.Context, rows snapshot) (conversion, error) {
-	result := conversion{Files: make([]sessionFile, 0, len(rows))}
-	size := len(`{"files":[]}`)
+type fingerprint struct {
+	rows   [sha256.Size]byte
+	digest string
+	size   int
+}
+
+// Hash all normalized fields in ledger order before sorting. A different
+// read order can only miss the cache. Variable-length model names have a
+// length prefix; session and key are fixed-width lowercase hex.
+func rowHash(rows []usage.Record) [sha256.Size]byte {
+	h := sha256.New()
+	// Reuse one scratch row rather than allocating byte slices for each ID.
+	buf := make([]byte, 0, 320)
+	for _, row := range rows {
+		buf = append(buf[:0], row.Session...)
+		buf = append(buf, row.Key...)
+		t := row.Tokens
+		for _, n := range [...]int64{row.Time, t.Input, t.Output, t.Read, t.Write, t.Reasoning, int64(len(row.Model))} {
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(n))
+		}
+		buf = append(buf, row.Model...)
+		h.Write(buf)
+	}
+	return [sha256.Size]byte(h.Sum(nil))
+}
+
+func render(ctx context.Context, rows snapshot, known map[string]string, previous map[string]fingerprint) ([]conversion, map[string]fingerprint, error) {
+	if len(rows) > maxFiles {
+		return nil, nil, errLimit
+	}
+	current := make(map[string]fingerprint, len(rows))
+	var result pageBuilder
+	total := 0
 	for _, id := range slices.Sorted(maps.Keys(rows)) {
 		if err := ctx.Err(); err != nil {
-			return conversion{}, err
+			return nil, nil, err
 		}
-		data, err := encode(rows[id])
-		if err != nil {
-			return conversion{}, err
+		name := usage.Filename(id)
+		fp := previous[name]
+		sum := rowHash(rows[id])
+		var data []byte
+		if fp.digest == "" || fp.digest != known[name] || fp.rows != sum {
+			var err error
+			data, err = encode(rows[id])
+			if err != nil {
+				return nil, nil, err
+			}
+			fp = fingerprint{sum, usage.Hash(data), len(data)}
 		}
-		file := sessionFile{Name: usage.Filename(id), Content: string(data)}
-		encoded, err := json.Marshal(file)
-		if err != nil {
-			return conversion{}, err
+		total += fp.size
+		if fp.size > maxFileBytes || total > maxSnapshotBytes {
+			return nil, nil, errLimit
 		}
-		if len(result.Files) > 0 {
-			size++ // comma
+		current[name] = fp
+		if err := result.add(name, data, known[name] == fp.digest); err != nil {
+			return nil, nil, err
 		}
-		size += len(encoded)
-		if size > maxResultBytes {
-			return conversion{}, errLimit
-		}
-		result.Files = append(result.Files, file)
 	}
-	return result, nil
+	return result.finish(), current, ctx.Err()
 }
 
 func encode(rows []usage.Record) ([]byte, error) {

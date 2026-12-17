@@ -229,7 +229,8 @@ func (r snapshot) scan(ctx context.Context, stmt *C.sqlite3_stmt, table string, 
 		if err != nil {
 			return errData
 		}
-		if text(0) == "" || text(1) == "" {
+		id, thread := text(0), text(1)
+		if id == "" || thread == "" {
 			return errData
 		}
 		var tokens [5]int64
@@ -246,9 +247,9 @@ func (r snapshot) scan(ctx context.Context, stmt *C.sqlite3_stmt, table string, 
 			return errData
 		}
 		rec := usage.Record{
-			Session: usage.Hash([]byte("thread\x00" + text(1))),
-			Key:     usage.Hash([]byte(table + "\x00" + text(0))),
-			Time:    at.UnixMilli(), Model: modelName(text(3), text(4)),
+			Session: usage.Hash([]byte("thread\x00" + thread)),
+			Key:     usage.Hash([]byte(table + "\x00" + id)),
+			Time:    at.UnixMilli(), Model: strings.Clone(modelName(text(3), text(4))),
 			Tokens: usage.Tokens{Input: input - read - write, Output: output, Read: read, Write: write, Reasoning: reasoning},
 		}
 		if !rec.Valid() {
@@ -260,9 +261,11 @@ func (r snapshot) scan(ctx context.Context, stmt *C.sqlite3_stmt, table string, 
 			}
 			continue
 		}
-		// The two fixed-width hashes alone consume 128 bytes per distinct
-		// record. Bound memory before assembling and measuring the wire JSON.
-		if len(seen) >= maxResultBytes/128 {
+		// Conservative early bounds; render counts the exact JSONL bytes,
+		// including the header and even files omitted from the wire.
+		const minRowBytes = 240
+		if len(seen) >= maxSnapshotBytes/minRowBytes || len(r[rec.Session]) >= maxFileBytes/minRowBytes ||
+			(len(r) >= maxFiles && r[rec.Session] == nil) {
 			return errLimit
 		}
 		seen[rec.Key] = rec

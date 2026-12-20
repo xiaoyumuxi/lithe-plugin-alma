@@ -243,8 +243,14 @@ func (r snapshot) scan(ctx context.Context, stmt *C.sqlite3_stmt, table string, 
 			}
 		}
 		input, output, read, write, reasoning := tokens[0], tokens[1], tokens[2], tokens[3], tokens[4]
-		if read+write > input || reasoning > output {
+		if read+write > input {
 			return errData
+		}
+		// Some providers report reasoning tokens a few tokens above the output
+		// count, for example when output is capped at max_tokens. Alma counts
+		// reasoning inside output, so clamp it instead of rejecting the snapshot.
+		if reasoning > output {
+			reasoning = output
 		}
 		rec := usage.Record{
 			Session: usage.Hash([]byte("thread\x00" + thread)),

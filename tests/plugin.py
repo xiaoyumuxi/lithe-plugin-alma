@@ -256,6 +256,15 @@ def verify(work, archive):
             convert('alma.invalidUsage')
             db.execute('DELETE FROM usage_records')
             db.commit()
+            # A provider may report reasoning above output; keep it within output
+            # instead of failing the whole snapshot.
+            db.execute("INSERT INTO usage_records VALUES('clamp','PRIVATE1','2025-03-02T00:00:00Z','m',NULL,10,5,0,0,9)")
+            db.commit()
+            clamped, = convert()
+            row, = [json.loads(line) for line in clamped['content'].splitlines()[1:]]
+            assert row['tokens'] == dict(input=10, output=5, cacheRead=0, cacheWrite5m=0, reasoning=5), row
+            db.execute('DELETE FROM usage_records')
+            db.commit()
             assert db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone() == (0, 0, 0)
         # Apple SQLite may retain an empty WAL and index after close.
         for suffix in ['-wal', '-shm']:

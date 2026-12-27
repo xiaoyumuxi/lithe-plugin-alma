@@ -1,5 +1,5 @@
 {
   "localizedDescriptions": {
-    "zh-Hans": "在 Lithe 终端里使用 Alma，并按会话查看它在本机的模型和 Token 用量（仅支持 Apple Silicon Mac）。"
+    "zh-Hans": "在 Lithe 里启动 Alma，并查看、搜索它在本机的对话和 Token 用量（仅支持 Apple Silicon Mac）。"
   }
 }

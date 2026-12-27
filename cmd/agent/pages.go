@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -17,7 +16,7 @@ const (
 	fragmentBytes = pageBudget/2 - 512
 	pageBudget    = maxResultBytes - 512
 	pageOverhead  = len(`{"files":[],"nextCursor":""}`) + 64
-	maxPending    = 2
+	maxPending    = 4
 	snapshotTTL   = time.Minute
 )
 
@@ -81,54 +80,37 @@ func (b *pageBuilder) finish() []conversion {
 	return b.pages
 }
 
-// Only alma/usage is accepted. Bind each single-use cursor to the exact
-// authorized path as well. No open SQLite objects survive a first request.
+// A cursor is good for one page of the source it was given for. No open
+// SQLite objects survive a first request.
 type pending struct {
-	path, cursor string
-	remaining    []conversion
-	expires      time.Time
-	timer        *time.Timer
+	source, cursor string
+	remaining      []conversion
+	expires        time.Time
+	timer          *time.Timer
 }
 
 type pageStore struct {
-	mu      sync.Mutex
-	active  []*pending
-	cache   map[string]fingerprint
-	cleanup *time.Timer
+	mu     sync.Mutex
+	active []*pending
 }
 
-func (s *pageStore) start(ctx context.Context, path string, rows snapshot, known map[string]string) (conversion, error) {
-	s.mu.Lock()
-	previous := s.cache
-	s.mu.Unlock()
-	batch, current, err := render(ctx, rows, known, previous)
-	if err != nil {
-		return conversion{}, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// Only the last successful build's hashes and byte counts are cached.
-	if s.cleanup != nil {
-		s.cleanup.Stop()
-	}
-	s.cache = current
-	var cleanup *time.Timer
-	cleanup = time.AfterFunc(snapshotTTL, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.cleanup == cleanup {
-			s.cache = nil
-			s.cleanup = nil
+func (s *pageStore) start(source string, files []snapshotFile, known map[string]string) (conversion, error) {
+	var builder pageBuilder
+	for _, file := range files {
+		if err := builder.add(file.name, file.data, known[file.name] == digest(file.data)); err != nil {
+			return conversion{}, err
 		}
-	})
-	s.cleanup = cleanup
+	}
+	batch := builder.finish()
 	if len(batch) == 1 {
 		return batch[0], nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if len(s.active) == maxPending {
 		s.remove(s.active[0])
 	}
-	p := &pending{path: path, remaining: batch, expires: time.Now().Add(snapshotTTL)}
+	p := &pending{source: source, remaining: batch, expires: time.Now().Add(snapshotTTL)}
 	p.timer = time.AfterFunc(snapshotTTL, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -138,11 +120,11 @@ func (s *pageStore) start(ctx context.Context, path string, rows snapshot, known
 	return s.take(p), nil
 }
 
-func (s *pageStore) resume(path, cursor string) (conversion, error) {
+func (s *pageStore) resume(source, cursor string) (conversion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, p := range s.active {
-		if p.cursor == cursor && p.path == path {
+		if p.cursor == cursor && p.source == source {
 			if !time.Now().Before(p.expires) {
 				s.remove(p)
 				break

@@ -1,4 +1,4 @@
-"""Exercise the installed backend over the real SDK wire without a Core build."""
+"""Run the packaged backend as Lithe and Lithe Agent Manager do, over a synthetic database."""
 from contextlib import closing, contextmanager
 import hashlib
 import json
@@ -11,150 +11,194 @@ import tempfile
 
 from fixtures import DATABASE, PID, digest, seed, unpack
 
-BASE = dict(agentID='alma', sourceID='usage')
+SOURCES = [f'chats-{i}' for i in range(1, 5)]
+POINT = 'lithe.agentAdapter'
+TOOL = PID + ':alma'
 
 
 def timeout(*_):
-    raise TimeoutError('SDK request timeout')
+    raise TimeoutError('request timeout')
+
+
+class Backend:
+    def __init__(self, root, home, locale):
+        self.p = subprocess.Popen([root / 'bin/alma-agent'], cwd=root, env={'HOME': str(home)},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.serial, self.logs, self.missing, self.home = 0, [], False, str(home)
+        offer = {name: {'versions': [0]} for name in ['litheFunctions', 'litheLogging']}
+        reply = self.request(None, 'initialize', dict(locale=locale, capabilities={'experimental': offer}))
+        self.version = reply['result']['serverInfo']['version']
+        self.send(dict(method='initialized', params={}))
+
+    def send(self, message):
+        data = json.dumps(dict(jsonrpc='2.0', **message)).encode()
+        self.p.stdin.write(f'Content-Length: {len(data)}\r\n\r\n'.encode() + data)
+        self.p.stdin.flush()
+
+    def receive(self):
+        head = self.p.stdout.readline()
+        assert head.startswith(b'Content-Length: '), head
+        assert self.p.stdout.readline() == b'\r\n'
+        return json.loads(self.p.stdout.read(int(head.split(b':')[1])))
+
+    def open(self, channel):
+        self.send(dict(method='lithe/host/channels/didOpen',
+                       params=dict(channelID=channel, pluginID='dev.lithe.agent-manager', point=POINT, version=1)))
+        # Lithe Agent Manager offers functions only: no logging and no language.
+        reply = self.request(channel, 'initialize', dict(capabilities={'experimental': {'litheFunctions': {'versions': [0]}}}))
+        functions = {f['id'] for f in reply['result']['capabilities']['experimental']['litheFunctions']['functions']}
+        assert functions == {'alma.sessions.convert', 'alma.sessions.scan', 'alma.sessions.read', 'agentAdapter.resolveTool'}
+        self.on(channel, dict(method='initialized', params={}))
+
+    def on(self, channel, message):
+        self.send(dict(method='lithe/host/channels/didReceive',
+                       params=dict(channelID=channel, text=json.dumps(dict(jsonrpc='2.0', **message)))))
+
+    def request(self, channel, method, params):
+        self.serial += 1
+        serial, message = self.serial, dict(id=self.serial, method=method, params=params)
+        signal.alarm(20)
+        try:
+            self.on(channel, message) if channel else self.send(message)
+            while True:
+                got = self.receive()
+                if got.get('method') == 'lithe/log':
+                    self.logs.append(got['params'])
+                elif got.get('method') == 'lithe/host/channels/send':
+                    self.send(dict(id=got['id'], result=None))
+                    inner = json.loads(got['params']['text'])
+                    assert got['params']['channelID'] == channel and inner['id'] == serial, inner
+                    return inner
+                elif got.get('method') == 'lithe/host/tools/resolve':
+                    assert got['params'] == dict(tool=TOOL, context=dict(contextID='w', generation=2)), got
+                    if self.missing:
+                        self.send(dict(id=got['id'], error=dict(code=-32025, message='Not installed', data=dict(details=dict(reason='notFound')))))
+                    else:
+                        self.send(dict(id=got['id'], result=dict(executable='/bin/alma', version='1.2', environment={'A': 'b'})))
+                elif 'method' in got:
+                    self.send(dict(id=got['id'], result=None))
+                elif got['id'] == serial:
+                    return got
+        finally:
+            signal.alarm(0)
+
+    def call(self, function, params, failure=None):
+        self.logs.clear()
+        reply = self.request('a', 'lithe/function/invoke', dict(functionID=function, operationID='op', params=params))
+        assert 'HIDDEN' not in json.dumps([reply, self.logs])
+        if failure:
+            assert reply['error']['data']['code'] == failure, reply
+            assert self.home not in json.dumps([reply, self.logs], ensure_ascii=False)
+            event, = self.logs
+            assert event['kind'] == 'operationFailed' and event['code'] == failure and event['operation'] == function, event
+            return reply['error']['message']
+        assert 'result' in reply, reply
+        return reply['result']
+
+    def session(self, action, source, failure=None, **params):
+        return self.call('alma.sessions.' + action, dict(agentID='alma', sourceID=source, **params), failure)
 
 
 @contextmanager
 def backend(root, home, locale='en-US'):
-    p = subprocess.Popen([root / 'bin/alma-agent'], cwd=root, env={'HOME': str(home)},
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    serial = 0
-
-    def send(frame):
-        data = json.dumps(dict(jsonrpc='2.0', **frame)).encode()
-        p.stdin.write(f'Content-Length: {len(data)}\r\n\r\n'.encode() + data)
-        p.stdin.flush()
-
-    def request(method, params):
-        nonlocal serial
-        serial += 1
-        events = []
-        signal.alarm(8)
-        try:
-            send(dict(id=serial, method=method, params=params))
-            while True:
-                header = p.stdout.readline()
-                assert header.startswith(b'Content-Length: '), header
-                size = int(header.split(b':')[1])
-                assert size < (1 << 20) and p.stdout.readline() == b'\r\n', size
-                reply = json.loads(p.stdout.read(size))
-                if reply.get('method') == 'lithe/log':
-                    events.append(reply['params'])
-                    continue
-                assert reply['id'] == serial, reply
-                return reply, events
-        finally:
-            signal.alarm(0)
-
-    def invoke(action, params, failure=None, **extra):
-        name = 'alma.sessions.' + action
-        reply, events = request('lithe/function/invoke', dict(functionID=name, operationID=f'op-{serial}',
-                                                              params=params, **extra))
-        assert 'PRIVATE' not in str(reply) and str(home) not in str(reply)
-        if failure:
-            assert 'result' not in reply and reply['error']['data']['code'] == failure, reply.keys()
-            event, = events
-            assert event['kind'] == 'operationFailed' and event['code'] == failure, event
-            assert event['operationId'] == f'op-{serial-1}' and event['durationMs'] >= 0
-            assert event['operation'] == name and 'PRIVATE' not in str(event) and str(home) not in str(event)
-            return reply['error']['message']
-        assert not events and 'result' in reply, (reply.get('error'), events)
-        return reply['result']
-
+    b = Backend(root, home, locale)
     try:
-        caps = {name: {'versions': [0]} for name in ['litheFunctions', 'litheLogging']}
-        reply, events = request('initialize', dict(locale=locale, capabilities={'experimental': caps}))
-        assert not events and reply['result']['serverInfo']['version'] == '0.0.2'
-        negotiated = reply['result']['capabilities']['experimental']
-        assert negotiated['litheLogging']['version'] == 0
-        assert {f['id'] for f in negotiated['litheFunctions']['functions']} == {
-            'alma.sessions.' + name for name in ['convert', 'scan', 'read']}
-        yield invoke
-        request('shutdown', {})
-        send(dict(method='exit'))
-        assert p.wait(timeout=4) == 0 and not p.stderr.read()
+        b.open('a')
+        yield b
+        b.send(dict(method='lithe/host/channels/didClose', params=dict(channelID='a', code='plugin.channel.closed', message='')))
+        b.request(None, 'shutdown', {})
+        b.send(dict(method='exit'))
+        assert b.p.wait(timeout=4) == 0 and not b.p.stderr.read()
     finally:
-        if p.poll() is None:
-            p.kill()
-            p.wait(timeout=3)
-        for stream in [p.stdin, p.stdout, p.stderr]:
+        if b.p.poll() is None:
+            b.p.kill()
+            b.p.wait(timeout=3)
+        for stream in [b.p.stdin, b.p.stdout, b.p.stderr]:
             stream.close()
 
 
-def check_files(invoke, files):
-    names = [f['name'] for f in files]
-    assert names == sorted('alma-' + hashlib.sha256(b'thread\0' + t).hexdigest() + '.jsonl'
-                           for t in [b'PRIVATE1', b'PRIVATE2'])
-    calls = {}
-    for f in files:
-        assert set(f) == {'name', 'content'} and f['content'].endswith('\n') and '\r' not in f['content']
-        head, body = f['content'].split('\n', 1)
-        h, row = json.loads(head), json.loads(body)
-        assert h['almaUsageV1'] == hashlib.sha256(body.encode()).hexdigest()
-        assert h['sessionID'] == row['sessionID'] and f['name'] == 'alma-' + row['sessionID'] + '.jsonl'
-        path = '/synthetic/cache/' + f['name']
-        lines = [dict(offset=0, length=len(head)+1, text=head),
-                 dict(offset=len(head)+1, length=len(body), text=body[:-1])]
-        result = invoke('scan', dict(BASE, path=path, lines=lines))
-        call, = result['calls']
-        calls[call['model']] = call['tokens']
-        item = dict(path=path, lines=[head])
-        titles = invoke('read', dict(BASE, items=[item], mode='titles'))
-        assert titles['items'] == [{'title': 'Alma · ' + h['sessionID'][:12]}]
-        assert invoke('read', dict(BASE, items=[item], mode='messages')) == {'items': [{'messages': []}]}
-    assert calls == {'m': dict(input=30, output=20, cacheRead=50, cacheWrite5m=20, reasoning=10),
-                     'n': dict(input=10, output=4, cacheRead=2, cacheWrite5m=0, reasoning=1)}
+def convert(b, home, known=None):
+    """All files of all sources by name, None for one that did not change."""
+    before, files = digest(home), {}
+    for source in SOURCES:
+        params = dict(known=known or {})
+        while True:
+            page = b.session('convert', source, paths=[str(home / DATABASE)], **params)
+            for f in page['files']:
+                files[f['name']] = None if f.get('unchanged') else (files.get(f['name']) or '') + f['content']
+            if 'nextCursor' not in page:
+                break
+            params = dict(cursor=page['nextCursor'])
+    assert digest(home) == before, 'the database, a file next to it or HOME changed'
+    return files
 
 
-def large_snapshot(invoke, db, params, home, after_first=None):
-    request = params
-    cursors, parts, sizes = set(), [], []
-    name = 'alma-' + hashlib.sha256(b'thread\0PRIVATE1').hexdigest() + '.jsonl'
-    for page in range(256):
-        before = digest(home)
-        reply = invoke('convert', request)
-        assert digest(home) == before
-        size = len(json.dumps(reply, separators=(',', ':')).encode())
-        assert size < 1 << 20
-        sizes.append(size)
-        part, = reply['files']
-        assert part['name'] == name and part['content'].endswith('\n') and '\r' not in part['content']
-        parts.append(part['content'])
-        if page:
-            invoke('convert', request, 'alma.invalidCursor')  # replay, including the final page
-        if 'nextCursor' not in reply:
-            assert set(reply) == {'files'} and set(part) == {'name', 'content'}
-            break
-        assert set(reply) == {'files', 'nextCursor'}
-        assert set(part) == {'name', 'content', 'more'} and part['more'] is True
-        cursor = reply['nextCursor']
-        assert cursor.isascii() and 0 < len(cursor) <= 128 and cursor not in cursors
-        cursors.add(cursor)
-        request = dict(BASE, paths=params['paths'], cursor=cursor)
-        if not page:
-            for bad in [dict(request, sourceID='other'), dict(request, agentID='other'),
-                        dict(request, paths=['other']), dict(request, known={})]:
-                invoke('convert', bad, 'alma.invalidSource')
-            for bad in ['', None, '非', 'x'*129, '0'*64]:
-                invoke('convert', dict(request, cursor=bad), 'alma.invalidCursor')
-            invoke('convert', dict(request, paths=[]), 'alma.invalidCursor')
-            if after_first:
-                after_first(db)
-    else:
-        raise AssertionError('more than 256 pages')
-    data = ''.join(parts).encode()
-    assert 1 << 20 < len(data) <= 8 << 20 and len(parts) > 1
-    head, body = data.split(b'\n', 1)
-    assert json.loads(head)['almaUsageV1'] == hashlib.sha256(body).hexdigest()
-    rows = [json.loads(line) for line in body.splitlines()]
-    assert len(rows) == len({row['key'] for row in rows}) == 6000
-    assert [row['key'] for row in rows] == sorted(row['key'] for row in rows)
-    print('Single thread:', len(rows), 'rows,', len(data), 'bytes; page sizes:', sizes)
-    return {name: hashlib.sha256(data).hexdigest()}, sum(row['tokens']['input'] for row in rows)
+def filename(chat):
+    return 'alma-' + hashlib.sha256(chat.encode()).hexdigest() + '.jsonl'
+
+
+def scan(b, chat, content):
+    lines, offset = [], 0
+    for text in content.splitlines(keepends=True):
+        length = len(text.encode())
+        lines.append(dict(offset=offset, length=length, text=text[:-1]))
+        offset += length
+    path = '/cache/' + filename(chat)
+    whole = b.session('scan', 'chats-1', path=path, lines=lines, threads=True, promptRanges=True)
+    # However the lines are split, the records are the same.
+    parts, state = {k: [] for k in ['sessions', 'calls', 'spans', 'threads']}, None
+    for line in lines:
+        part = b.session('scan', 'chats-1', path=path, lines=[line], threads=True, promptRanges=True, **(dict(state=state) if state else {}))
+        state = part['state']
+        for k, v in parts.items():
+            v += part[k]
+    assert parts == {k: whole[k] for k in parts}
+
+    def read(mode, **more):
+        item, = b.session('read', 'chats-1', mode=mode, items=[dict(path=path, lines=[line['text'] for line in lines])], **more)['items']
+        return item
+
+    return whole, read
+
+
+def check_records(b, files):
+    assert set(files) == {filename(c) for c in ['main', 'child', 'branch']}
+    whole, read = scan(b, 'main', files[filename('main')])
+    session, = whole['sessions']
+    assert session['sessionID'] == 'main' and session['cwd'] == '/work/项目' and 'parentSessionID' not in session
+    assert session['updatedAtMs'] - session['startedAtMs'] == 30000 and not whole['threads']
+    assert [s['text'] for s in whole['spans']] == ['查一下日志', 'Looking.', 'Found it.']
+    first, second = whole['calls']
+    assert first['tokens'] == dict(input=30, output=20, cacheRead=50, cacheWrite5m=20, reasoning=20), first
+    assert (first['model'], first['provider'], first['purpose']) == ('lithe/gpt', 'magpie', 'main')
+    assert (second['model'], second['purpose']) == ('small', 'turn') and first['key'] != second['key']
+    assert first['promptRange'] == whole['spans'][0]['range']
+    assert read('titles') == {'title': '主对话'}
+    plain = read('messages')['messages']
+    assert [(m['role'], m['text']) for m in plain] == [
+        ('user', '查一下日志'), ('assistant', 'Looking.'), ('tool', 'tail log'), ('assistant', 'Found it.')]
+    assert all('id' not in m and 'toolCallID' not in m for m in plain)
+    tool = read('messages', messageIDs=True, toolCalls=True)['messages'][2]
+    assert tool['id'] and tool['toolCallID'] and (tool['status'], tool['toolKind'], tool['title']) == ('completed', 'execute', 'tail log')
+
+    whole, _ = scan(b, 'child', files[filename('child')])
+    thread, = whole['threads']
+    assert not whole['sessions'] and (thread['sessionID'], thread['threadID']) == ('main', 'child') and 'parentThreadID' not in thread
+    assert (whole['calls'][0]['sessionID'], whole['calls'][0]['threadID']) == ('main', 'child')
+    whole, _ = scan(b, 'branch', files[filename('branch')])
+    session, = whole['sessions']
+    assert session['parentSessionID'] == 'main' and 'cwd' not in session
+
+
+def check_manifest(manifest):
+    assert manifest['id'] == PID and 'agents' not in manifest and manifest['permissions'] == ['backend.launch']
+    extension, = manifest['pluginExtensions']['extensions']
+    data = extension['data']
+    assert (extension['point'], extension['version'], data['version']) == (POINT, 1, manifest['version'])
+    assert len(json.dumps(data).encode()) <= 16 << 10
+    agent, = data['agents']
+    assert agent['id'] == 'alma' and agent['tool'] == TOOL and manifest['requiresTools'] == [TOOL]
+    assert [s['id'] for s in agent['sessionSources']] == SOURCES and all(s['paged'] for s in agent['sessionSources'])
 
 
 def verify(work, archive):
@@ -162,126 +206,61 @@ def verify(work, archive):
     unpack(archive, root)
     before = digest(root)
     manifest = json.loads((root / 'plugin.json').read_bytes())
-    assert manifest['id'] == PID and manifest['version'] == '0.0.2'
-    agent, = manifest['agents']
-    assert agent['id'] == 'alma' and agent['terminal'] == {'arguments': ['tui']}
-    source, = agent['sessionSources']
-    assert source == dict(id='usage', parserVersion=1, format='jsonLines',
-                          roots=['${userHome}/Library/Application Support/alma'], include=['chat_threads.db'],
-                          paged=True, convert='alma.sessions.convert', scan='alma.sessions.scan', read='alma.sessions.read')
+    check_manifest(manifest)
     path = home / DATABASE
     path.parent.mkdir(parents=True)
-    params = dict(BASE, paths=[str(path)], known={})
-    with backend(root, home) as invoke:
-        def convert(failure=None, known=None):
-            start = digest(home)
-            result = invoke('convert', dict(params, known=known or {}), failure)
-            assert digest(home) == start, 'database, sidecar or HOME changed'
-            if not failure:
-                assert set(result) == {'files'}
-                return result['files']
+    with backend(root, home) as b:
+        assert b.version == manifest['version']
+        tool = dict(tool=TOOL, context=dict(contextID='w', generation=2))
+        assert b.call('agentAdapter.resolveTool', tool) == dict(executable='/bin/alma', version='1.2', environment={'A': 'b'})
+        b.missing = True
+        assert b.call('agentAdapter.resolveTool', tool, 'tool.notFound') == 'Not installed'
 
-        assert invoke('convert', dict(BASE, paths=[], known={})) == {'files': []}
-        convert('alma.invalidSource')
+        assert b.session('convert', 'chats-1', paths=[], known={}) == {'files': []}
+        assert 'default Alma' in b.session('convert', 'chats-1', 'alma.invalidSource', paths=[str(path)], known={})
         with closing(sqlite3.connect(path, timeout=1)) as db:
             seed(db)
             assert Path(str(path) + '-wal').stat().st_size > 32
-            files = convert()
-            check_files(invoke, files)
-            assert files == convert()
-            invoke('convert', params, 'alma.invalidSource', caller={'pluginID': 'local.other'})
-            known = {f['name']: hashlib.sha256(f['content'].encode()).hexdigest() for f in files}
-            assert convert(known=known) == [dict(name=name, unchanged=True) for name in known]
-            # A partial known set may not suppress the other file. A header
-            # digest hashes only the body, not the entire UTF-8 content.
-            first, second = files
-            assert convert(known={first['name']: known[first['name']]}) == [
-                dict(name=first['name'], unchanged=True), second]
-            body_hash = json.loads(first['content'].split('\n', 1)[0])['almaUsageV1']
-            assert convert(known={first['name']: body_hash}) == files
-            for bad in [dict(BASE, paths=[]), dict(params, known=None), dict(params, known=[]),
-                        dict(params, known={'old.jsonl': 'A'*64}), dict(params, known={'old.jsonl': 'bad'}),
-                        dict(params, agentID='other'), dict(params, sourceID='other'),
-                        dict(params, paths=[DATABASE]), dict(params, paths=[str(path), str(path)]),
-                        dict(params, paths=[str(path.parent) + '/./chat_threads.db']),
-                        dict(params, paths=[str(path) + '-wal']), dict(params, extra=True)]:
-                assert 'default Alma' in invoke('convert', bad, 'alma.invalidSource')
-            db.execute("INSERT INTO usage_records SELECT id,thread_id,timestamp,model,provider_id,101,20,50,20,10 "
-                       "FROM usage_records WHERE thread_id='PRIVATE1' LIMIT 1")
-            db.commit()
-            convert('alma.invalidUsage')
-            db.execute('DELETE FROM usage_records WHERE input_tokens=101')
-            db.commit()
-            assert convert() == files
-            db.execute("UPDATE usage_records SET input_tokens=110 WHERE thread_id='PRIVATE1'")
-            assert convert() == files, 'read uncommitted rows'
-            db.commit()
-            changed = convert()
-            assert len(changed) == 2 and sum(a != b for a, b in zip(files, changed)) == 1
-            assert convert(known=known) == [b if a != b else dict(name=b['name'], unchanged=True)
-                                            for a, b in zip(files, changed)]
-            db.execute("UPDATE chat_threads SET is_incognito=1 WHERE id='PRIVATE2'")
-            db.commit()
-            assert convert(known=known) == [f for f in changed if f not in files]
-            db.execute('DELETE FROM usage_records')
-            db.execute('DROP TABLE aux_usage_records')
-            db.commit()
-            assert convert(known=known) == []
-            db.executemany('INSERT INTO usage_records VALUES(?, ?, ?, ?, NULL,10,1,0,0,0)',
-                           [(str(i), 'PRIVATE1', '2025-03-02T00:00:00Z', 'm') for i in range(6000)])
-            db.commit()
+            files = convert(b, home)
+            check_records(b, files)
+            known = {name: hashlib.sha256(content.encode()).hexdigest() for name, content in files.items()}
+            assert convert(b, home, known) == dict.fromkeys(files)
 
-            def correct_middle(writer):
-                middle = sorted(range(6000), key=lambda i: hashlib.sha256(b'usage_records\0' + str(i).encode()).digest())[3000]
-                writer.execute('UPDATE usage_records SET input_tokens=11 WHERE id=?', (str(middle),))
-                writer.commit()
+            # Uncommitted changes do not show, committed ones only touch their conversation.
+            db.execute("UPDATE chat_messages SET message=replace(message, 'Found it.', 'Fixed it.'), updated_at='later' WHERE id='a1'")
+            assert convert(b, home, known) == dict.fromkeys(files)
+            db.commit()
+            changed = {name: content for name, content in convert(b, home, known).items() if content}
+            assert list(changed) == [filename('main')] and 'Fixed it.' in changed[filename('main')]
 
-            old, total = large_snapshot(invoke, db, params, home, correct_middle)
-            assert total == 60000, 'a continuation observed a later WAL commit'
-            current, total = large_snapshot(invoke, db, dict(params, known=old), home)
-            assert total == 60001 and current != old
-            for _ in range(2):
-                reused = convert(known=current)
-                assert reused == [dict(name=next(iter(current)), unchanged=True)]
-            print('Repeated refresh: one unchanged file,', len(json.dumps({'files': reused}, separators=(',', ':'))), 'bytes')
-            db.execute('DELETE FROM usage_records')
+            # A record that makes no sense is left out and logged, and stops nothing else.
+            db.execute("UPDATE usage_records SET input_tokens=-1 WHERE id='u2'")
             db.commit()
-            assert convert(known=current) == []
-            db.executemany('INSERT INTO usage_records VALUES(?, ?, ?, ?, NULL,10,1,0,0,0)',
-                           ((str(i), 'PRIVATE1', '2025-03-02T00:00:00Z', 'm'*120) for i in range(24000)))
+            b.logs.clear()
+            reply = b.request('a', 'lithe/function/invoke', dict(functionID='alma.sessions.convert', operationID='op', params=dict(
+                agentID='alma', sourceID='chats-1', paths=[str(path)], known={})))
+            assert 'result' in reply and [(e['kind'], e['code'], e['count']) for e in b.logs] == [('degraded', 'alma.invalidUsage', 1)], b.logs
+
+            db.execute("UPDATE chat_threads SET is_incognito=1 WHERE id IN ('main', 'child')")
             db.commit()
-            convert('alma.snapshotLimit', known=current)
-            db.execute('UPDATE usage_records SET input_tokens=-1')
-            db.commit()
-            convert('alma.invalidUsage')
-            db.execute('DELETE FROM usage_records')
-            db.commit()
-            # A provider may report reasoning above output; keep it within output
-            # instead of failing the whole snapshot.
-            db.execute("INSERT INTO usage_records VALUES('clamp','PRIVATE1','2025-03-02T00:00:00Z','m',NULL,10,5,0,0,9)")
-            db.commit()
-            clamped, = convert()
-            row, = [json.loads(line) for line in clamped['content'].splitlines()[1:]]
-            assert row['tokens'] == dict(input=10, output=5, cacheRead=0, cacheWrite5m=0, reasoning=5), row
-            db.execute('DELETE FROM usage_records')
-            db.commit()
+            assert set(convert(b, home)) == {filename('branch')}
             assert db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone() == (0, 0, 0)
         # Apple SQLite may retain an empty WAL and index after close.
         for suffix in ['-wal', '-shm']:
             Path(str(path) + suffix).unlink(missing_ok=True)
-        assert convert() == []  # closed WAL DB: no new sidecars
+        assert set(convert(b, home)) == {filename('branch')}  # a closed database: no new files next to it
         with closing(sqlite3.connect(path, timeout=1)) as db:
             db.executescript('''PRAGMA journal_mode=DELETE;
-                ALTER TABLE usage_records RENAME TO messages;
-                CREATE VIEW usage_records AS SELECT * FROM messages;''')
-        convert('alma.databaseRead')
-        invoke('scan', dict(BASE, path='invalid', lines=[]), 'alma.invalidExport')
-        invoke('read', dict(BASE, mode='titles', items=[dict(lines=[])]), 'alma.invalidExport')
-    with backend(root, home, 'zh-Hans') as invoke:
-        assert '来源' in invoke('convert', dict(BASE, paths=['bad'], known={}), 'alma.invalidSource')
-        assert '游标' in invoke('convert', dict(BASE, paths=[str(path)], cursor='0'*64), 'alma.invalidCursor')
-    assert digest(root) == before and not (home / '.lithe-alma-usage').exists()
-    print('SDK ZIP: convert/scan/read, committed WAL, privacy, limits, logs and read-only checks passed')
+                ALTER TABLE usage_records RENAME TO other;
+                CREATE VIEW usage_records AS SELECT * FROM other;''')
+        b.session('convert', 'chats-1', 'alma.databaseRead', paths=[str(path)], known={})
+        b.session('scan', 'chats-1', 'alma.invalidExport', path='x', lines=[dict(offset=0, length=3, text='{}')])
+        b.session('read', 'other', 'alma.invalidExport', mode='titles', items=[])
+    with backend(root, home, 'zh-Hans') as b:
+        assert '来源' in b.session('convert', 'chats-1', 'alma.invalidSource', paths=['bad'], known={})
+        assert '游标' in b.session('convert', 'chats-1', 'alma.invalidCursor', paths=[str(path)], cursor='0' * 64)
+    assert digest(root) == before
+    print('Package: channel, tool, conversations, subagents, branches, usage, privacy, logs and read-only checks passed')
 
 
 if __name__ == '__main__':

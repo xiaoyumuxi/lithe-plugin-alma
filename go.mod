@@ -1,5 +1,5 @@
 module github.com/xiaoyumuxi/lithe-plugin-alma
 
-go 1.26.0
+go 1.27.4
 
 require github.com/Lithe-IDEA/Lithe-core-rust/shared/plugins/sdk/go v0.1.0

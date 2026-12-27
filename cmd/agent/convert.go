@@ -1,39 +1,34 @@
 package main
 
 import (
-	"bytes"
-	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
-	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/Lithe-IDEA/Lithe-core-rust/shared/plugins/sdk/go/lithe"
-	"github.com/xiaoyumuxi/lithe-plugin-alma/internal/usage"
 )
 
-// The pinned SDK limits the complete serialized function result, not the
-// unescaped sum of JSONL bytes. Never return a truncated replacement snapshot.
+// The SDK limits the complete serialized function result, not the
+// unescaped sum of JSONL bytes.
 const (
-	maxResultBytes   = 1 << 20
-	maxFileBytes     = 8 << 20
-	maxSnapshotBytes = 16 << 20
-	maxFiles         = 4096
-	maxPages         = 256
-	databaseName     = "Library/Application Support/alma/chat_threads.db"
+	maxResultBytes = 1 << 20
+	maxPages       = 256
+	databaseName   = "Library/Application Support/alma/chat_threads.db"
 )
+
+var digestPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 var (
-	errSource = errors.New("invalid usage source")
+	errSource = errors.New("invalid session source")
 	errLimit  = errors.New("snapshot exceeds limit")
 	errCursor = errors.New("invalid or expired cursor")
 )
@@ -51,12 +46,17 @@ type conversion struct {
 }
 
 func convert(params json.RawMessage, call *lithe.Context) (any, error) {
-	ctx, cancel := context.WithTimeout(call.Cancellation().Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(call.Cancellation().Context(), 50*time.Second)
 	defer cancel()
 	var result conversion
 	err := errSource
 	if call.Caller() == nil {
-		result, err = convertSource(ctx, params)
+		var skipped uint64
+		result, skipped, err = convertSource(ctx, params)
+		if skipped > 0 {
+			// Best effort; never names a record.
+			_ = call.Diagnostics().Degraded(convertFunction, "alma.invalidUsage", skipped)
+		}
 	}
 	if cancelled := call.CheckCancelled(); cancelled != nil {
 		return nil, cancelled
@@ -64,16 +64,14 @@ func convert(params json.RawMessage, call *lithe.Context) (any, error) {
 	if err == nil {
 		return result, nil
 	}
-	code, en, zh := "alma.databaseRead", "Cannot read Alma usage. Check access and retry.", "无法读取 Alma 用量，请检查权限后重试。"
+	code, en, zh := "alma.databaseRead", "Cannot read Alma conversations. Check access and retry.", "无法读取 Alma 对话，请检查权限后重试。"
 	switch err {
 	case errSource:
 		code, en, zh = "alma.invalidSource", "Check the default Alma session source.", "请检查默认 Alma 会话来源。"
 	case errLimit:
-		code, en, zh = "alma.snapshotLimit", "Alma usage exceeds the snapshot limits. No partial snapshot was returned.", "Alma 用量超过快照上限，未返回部分快照。"
+		code, en, zh = "alma.snapshotLimit", "Alma usage records exceed the snapshot limits.", "Alma 用量记录超过快照上限。"
 	case errCursor:
 		code, en, zh = "alma.invalidCursor", "Invalid or expired Alma cursor. Restart the sync.", "Alma 分页游标无效或已过期，请重新同步。"
-	case errData:
-		code, en, zh = "alma.invalidUsage", "Check Alma usage data before retrying.", "请检查 Alma 用量数据后重试。"
 	}
 	if lang, _ := call.Backend().Locale(); strings.HasPrefix(strings.ToLower(lang), "zh") {
 		return nil, lithe.NewPluginError(code, zh)
@@ -81,47 +79,48 @@ func convert(params json.RawMessage, call *lithe.Context) (any, error) {
 	return nil, lithe.NewPluginError(code, en)
 }
 
-func convertSource(ctx context.Context, params json.RawMessage) (conversion, error) {
+func convertSource(ctx context.Context, params json.RawMessage) (conversion, uint64, error) {
 	var fields map[string]json.RawMessage
 	var agent, source string
 	var paths []string
 	// Reject duplicate fields (including known keys) before decoding to maps.
 	if !jsontext.Value(params).IsValid() || json.Unmarshal(params, &fields) != nil || len(fields) != 4 ||
 		json.Unmarshal(fields["agentID"], &agent) != nil || agent != "alma" ||
-		json.Unmarshal(fields["sourceID"], &source) != nil || source != "usage" ||
+		json.Unmarshal(fields["sourceID"], &source) != nil || !slices.Contains(sources, source) ||
 		json.Unmarshal(fields["paths"], &paths) != nil || paths == nil || len(paths) > 1 {
-		return conversion{}, errSource
+		return conversion{}, 0, errSource
 	}
 	if err := ctx.Err(); err != nil {
-		return conversion{}, err
+		return conversion{}, 0, err
 	}
 	var known map[string]string
 	var cursor string
 	if raw, next := fields["cursor"]; next {
-		if json.Unmarshal(raw, &cursor) != nil || !usage.ID.MatchString(cursor) || len(paths) != 1 {
-			return conversion{}, errCursor
+		if json.Unmarshal(raw, &cursor) != nil || !digestPattern.MatchString(cursor) || len(paths) != 1 {
+			return conversion{}, 0, errCursor
 		}
 	} else {
 		if json.Unmarshal(fields["known"], &known) != nil || known == nil || len(known) > maxFiles {
-			return conversion{}, errSource
+			return conversion{}, 0, errSource
 		}
 		for name, digest := range known {
-			if !usage.ID.MatchString(digest) || !strings.HasSuffix(name, ".jsonl") || strings.ContainsAny(name, "/\\\x00") {
-				return conversion{}, errSource
+			if !digestPattern.MatchString(digest) || !strings.HasSuffix(name, ".jsonl") || strings.ContainsAny(name, "/\\\x00") {
+				return conversion{}, 0, errSource
 			}
 		}
 	}
 	// An authorized sync may match nothing. Do not discover a path ourselves.
 	if len(paths) == 0 {
-		return conversion{Files: []sessionFile{}}, nil
+		return conversion{Files: []sessionFile{}}, 0, nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || !filepath.IsAbs(home) || home == "/" || filepath.Clean(home) != home ||
 		os.Geteuid() == 0 || os.Getuid() != os.Geteuid() || paths[0] != filepath.Join(home, databaseName) {
-		return conversion{}, errSource
+		return conversion{}, 0, errSource
 	}
 	if cursor != "" {
-		return pages.resume(paths[0], cursor)
+		page, err := pages.resume(source, cursor)
+		return page, 0, err
 	}
 	// Bound concurrent SQLite scans and full-snapshot construction. Existing
 	// cursors use a separate lock and need not wait for a new conversion.
@@ -129,7 +128,7 @@ func convertSource(ctx context.Context, params json.RawMessage) (conversion, err
 	case building <- struct{}{}:
 		defer func() { <-building }()
 	case <-ctx.Done():
-		return conversion{}, ctx.Err()
+		return conversion{}, 0, ctx.Err()
 	}
 	path := paths[0]
 	// macOS temporary HOME directories can use these two system aliases.
@@ -141,11 +140,16 @@ func convertSource(ctx context.Context, params json.RawMessage) (conversion, err
 			}
 		}
 	}
-	rows, err := load(ctx, path)
+	chats, skipped, err := recent.read(ctx, path)
 	if err != nil {
-		return conversion{}, err
+		return conversion{}, 0, err
 	}
-	return pages.start(ctx, paths[0], rows, known)
+	files, err := snapshot(ctx, chats, source)
+	if err != nil {
+		return conversion{}, 0, err
+	}
+	page, err := pages.start(source, files, known)
+	return page, skipped, err
 }
 
 // Check each component without following links. SQLite also opens with
@@ -190,85 +194,36 @@ func inspect(path string) (os.FileInfo, bool, error) {
 	return main, wal, nil
 }
 
-type fingerprint struct {
-	rows   [sha256.Size]byte
-	digest string
-	size   int
+// recentChats keeps what the messages said, as one sync reads the database once for each source and
+// the next finds most of it unchanged. building allows one reader at a time.
+type recentChats struct {
+	mu      sync.Mutex
+	parsed  map[string]parsed
+	cleanup *time.Timer
 }
 
-// Hash all normalized fields in ledger order before sorting. A different
-// read order can only miss the cache. Variable-length model names have a
-// length prefix; session and key are fixed-width lowercase hex.
-func rowHash(rows []usage.Record) [sha256.Size]byte {
-	h := sha256.New()
-	// Reuse one scratch row rather than allocating byte slices for each ID.
-	buf := make([]byte, 0, 320)
-	for _, row := range rows {
-		buf = append(buf[:0], row.Session...)
-		buf = append(buf, row.Key...)
-		t := row.Tokens
-		for _, n := range [...]int64{row.Time, t.Input, t.Output, t.Read, t.Write, t.Reasoning, int64(len(row.Model))} {
-			buf = binary.LittleEndian.AppendUint64(buf, uint64(n))
-		}
-		buf = append(buf, row.Model...)
-		h.Write(buf)
-	}
-	return [sha256.Size]byte(h.Sum(nil))
-}
+const recentTTL = 10 * time.Minute
 
-func render(ctx context.Context, rows snapshot, known map[string]string, previous map[string]fingerprint) ([]conversion, map[string]fingerprint, error) {
-	if len(rows) > maxFiles {
-		return nil, nil, errLimit
-	}
-	current := make(map[string]fingerprint, len(rows))
-	var result pageBuilder
-	total := 0
-	for _, id := range slices.Sorted(maps.Keys(rows)) {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		name := usage.Filename(id)
-		fp := previous[name]
-		sum := rowHash(rows[id])
-		var data []byte
-		if fp.digest == "" || fp.digest != known[name] || fp.rows != sum {
-			var err error
-			data, err = encode(rows[id])
-			if err != nil {
-				return nil, nil, err
-			}
-			fp = fingerprint{sum, usage.Hash(data), len(data)}
-		}
-		total += fp.size
-		if fp.size > maxFileBytes || total > maxSnapshotBytes {
-			return nil, nil, errLimit
-		}
-		current[name] = fp
-		if err := result.add(name, data, known[name] == fp.digest); err != nil {
-			return nil, nil, err
-		}
-	}
-	return result.finish(), current, ctx.Err()
-}
+var recent recentChats
 
-func encode(rows []usage.Record) ([]byte, error) {
-	slices.SortFunc(rows, func(a, b usage.Record) int {
-		if n := cmp.Compare(a.Time, b.Time); n != 0 {
-			return n
-		}
-		return cmp.Compare(a.Key, b.Key)
+func (r *recentChats) read(ctx context.Context, path string) (map[string]*chat, uint64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	chats, now, skipped, err := readChats(ctx, path, r.parsed)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, c := range chats {
+		c.arrange()
+	}
+	r.parsed = now
+	if r.cleanup != nil {
+		r.cleanup.Stop()
+	}
+	r.cleanup = time.AfterFunc(recentTTL, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.parsed = nil
 	})
-	var body, out bytes.Buffer
-	e := json.NewEncoder(&body)
-	for _, row := range rows {
-		if err := e.Encode(row); err != nil {
-			return nil, err
-		}
-	}
-	h := usage.Header{Digest: usage.Hash(body.Bytes()), Session: rows[0].Session, First: rows[0].Time, Last: rows[len(rows)-1].Time}
-	if err := json.NewEncoder(&out).Encode(h); err != nil {
-		return nil, err
-	}
-	out.Write(body.Bytes())
-	return out.Bytes(), nil
+	return chats, skipped, nil
 }

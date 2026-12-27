@@ -40,30 +40,21 @@ def build(work, check):
             raise SystemExit('Core lock mismatch / Core 版本不符')
     subprocess.run(['tar', '-xf', '-', '-C', work], input=git('archive', REV, SDK), timeout=15, check=True)
     shutil.copyfile(ROOT / 'go.mod', work / 'go.mod')
-    for directory in ['cmd', 'internal']:
+    for directory in ['cmd']:
         shutil.copytree(ROOT / directory, work / directory)
     env = dict(os.environ, GOWORK='off', GOPROXY='off', GOTOOLCHAIN='local', GOFLAGS='',
                CGO_ENABLED='1', MACOSX_DEPLOYMENT_TARGET='13.0', CGO_CFLAGS='-O2 -mmacosx-version-min=13.0',
                CGO_LDFLAGS='-mmacosx-version-min=13.0')
 
     def go(*args):
-        subprocess.run(['go', *args], cwd=work, env=env, timeout=90, check=True)
+        subprocess.run(['go', *args], cwd=work, env=env, timeout=180, check=True)
 
-    # jsontext is experimental in Go 1.26; newer vet requires a 1.27
-    # language directive. Adjust only temporary module metadata, not sources.
-    toolchain = subprocess.check_output(['go', 'env', 'GOVERSION'], cwd=work, env=env, text=True, timeout=10)
-    if toolchain.startswith('go1.26.'):
-        env['GOEXPERIMENT'] = 'jsonv2'
-        go('mod', 'edit', '-go=1.26.0', work / SDK / 'go.mod')
-    else:
-        go('mod', 'edit', '-go=1.27.0')
-        go('mod', 'edit', '-go=1.27.0', work / SDK / 'go.mod')
     go('mod', 'edit', '-replace=github.com/Lithe-IDEA/Lithe-core-rust/' + SDK + '=./' + SDK)
     if check:
         go('test', '-count=1', '-timeout=15s', './...')
         go('vet', './...')
     exe = work / 'alma-agent'
-    go('build', '-trimpath', '-buildvcs=false', '-ldflags=-s -w', '-o', exe, './cmd/agent')
+    go('build', '-trimpath', '-buildvcs=false', '-ldflags=-s -w -X main.version=' + VERSION, '-o', exe, './cmd/agent')
     subprocess.run(['codesign', '--verify', exe], timeout=10, check=True)
     pack(work / PLUGIN, [('plugin.json', ROOT / 'plugin.json', 0o644), ('bin/alma-agent', exe, 0o755)])
     if check:

@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/Lithe-IDEA/Lithe-core-rust/shared/plugins/sdk/go/lithe"
-	"local.yaoyao/alma-agent/internal/usage"
+	"github.com/xiaoyumuxi/lithe-plugin-alma/internal/usage"
 )
 
 // The pinned SDK limits the complete serialized function result, not the

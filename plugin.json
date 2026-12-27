@@ -1,18 +1,18 @@
 {
   "schemaVersion": 0,
-  "id": "local.yaoyao.alma-agent",
+  "id": "io.github.xiaoyumuxi.alma-agent",
   "displayName": "Alma",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "pluginAPIVersion": 0,
   "requires": { "agents": 0, "backend": 0, "toolDefinitions": 0 },
-  "requiresTools": ["local.yaoyao.alma-agent:alma"],
-  "vendor": { "id": "local.yaoyao", "displayName": "yaoyao", "signatureRequirement": "none" },
+  "requiresTools": ["io.github.xiaoyumuxi.alma-agent:alma"],
+  "vendor": { "id": "io.github.xiaoyumuxi", "displayName": "xiaoyumuxi", "signatureRequirement": "none" },
   "permissions": ["agents.run", "agents.sessions.read", "backend.launch"],
   "activationEvents": ["onAgent:alma"],
   "agents": [{
     "id": "alma",
     "displayName": "Alma",
-    "tool": "local.yaoyao.alma-agent:alma",
+    "tool": "io.github.xiaoyumuxi.alma-agent:alma",
     "terminal": { "arguments": ["tui"] },
     "sessionSources": [{
       "id": "usage",
@@ -27,7 +27,7 @@
     }]
   }],
   "toolDefinitions": [{
-    "id": "local.yaoyao.alma-agent:alma",
+    "id": "io.github.xiaoyumuxi.alma-agent:alma",
     "displayName": "Alma CLI",
     "executableLayouts": [{"path": "bin/alma", "platforms": ["macos"]}],
     "executables": [

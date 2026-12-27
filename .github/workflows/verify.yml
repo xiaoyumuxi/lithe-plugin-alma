@@ -1,4 +1,4 @@
-name: Verify and prerelease Alma Agent
+name: Verify and release Alma Agent
 
 on:
   push:
@@ -64,7 +64,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
-          name: prerelease
+          name: release-package
           path: release/
           if-no-files-found: error
           retention-days: 1
@@ -79,13 +79,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: prerelease
-      - name: Publish tested package as a prerelease
+          name: release-package
+      - name: Publish tested package
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shasum -a 256 -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --prerelease --title "Alma Agent $GITHUB_REF_NAME" \
+            --verify-tag --title "Alma Agent $GITHUB_REF_NAME" \
             --notes-file "$GITHUB_REF_NAME.md" \
             "alma-agent-${GITHUB_REF_NAME#v}-darwin-arm64.zip" SHA256SUMS

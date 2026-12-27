@@ -1,4 +1,4 @@
-module local.yaoyao/alma-agent
+module github.com/xiaoyumuxi/lithe-plugin-alma
 
 go 1.26.0
 

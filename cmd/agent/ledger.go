@@ -69,7 +69,7 @@ import (
 	"time"
 	"unsafe"
 
-	"local.yaoyao/alma-agent/internal/usage"
+	"github.com/xiaoyumuxi/lithe-plugin-alma/internal/usage"
 )
 
 var (

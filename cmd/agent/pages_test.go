@@ -8,7 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"local.yaoyao/alma-agent/internal/usage"
+	"github.com/xiaoyumuxi/lithe-plugin-alma/internal/usage"
 )
 
 func sessionRows(id string, n int) []usage.Record {

@@ -4,7 +4,7 @@ from pathlib import Path
 import zipfile
 
 DATABASE = 'Library/Application Support/alma/chat_threads.db'
-PID = 'local.yaoyao.alma-agent'
+PID = 'io.github.xiaoyumuxi.alma-agent'
 KEY = PID + '/alma'
 TARGET = dict(pluginID=PID, agentID='alma')
 

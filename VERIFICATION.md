@@ -1,6 +1,12 @@
-# Alma Agent v0.0.1 · 本地验证记录
+# Alma Agent v0.0.2 · 本地验证记录
 
-独立 Git 仓库 `agent-v2`，预发布验证。ID `local.yaoyao.alma-agent`；schema、pluginAPI、agents、backend、toolDefinitions 均为 0；`onAgent:alma` 按需激活。程序、三项权限用途、构建资源、离线复用及双语说明见 `README.md`，清单见 `plugin.json`。未修改宿主和 Core，未提交 PR。需要 Core 另行支持通用 API-45 `sessionSources.convert` + `paged: true` 及相应授权、缓存与读取路由。
+ID `io.github.xiaoyumuxi.alma-agent`；schema、pluginAPI、agents、backend、toolDefinitions 均为 0；`onAgent:alma` 按需激活。程序、三项权限用途、构建资源、离线复用及双语说明见 `README.md`，清单见 `plugin.json`。依赖通用 API-45 `sessionSources.convert` + `paged: true`，Lithe Desktop 0.8.37 起支持。
+
+## 0.0.2 复验（2026-12-27）
+
+Go 1.27.4 下 `python3 -B build.py --test` 通过。`tests/integration.py` 用 Lithe 本机构建的 release Core 静态库和 Core `420af5119ffd6c3cd192693e772128746b7cf7ee`（Lithe Desktop 当前固定修订）的契约通过：清单 schema、安装审查、权限拒绝、分页同步、重复刷新、修正和删除。均使用合成数据，没有在完整桌面窗口里安装或启动 Alma CLI。
+
+以下是 0.0.1 的记录，其中“固定版”指当时的 Core 修订。
 
 ## 版本和验证边界
 
@@ -27,7 +33,7 @@
 
 ## 日志接线和未通过项
 
-Go SDK 后端 `bin/alma-agent`，协商 `litheLogging:0`，由 Core 映射至 `plugins/local.yaoyao.alma-agent/host`，进程生命周期由宿主管理。失败只交 SDK 上报一次，取消不记录。无低频写操作、无降级或恢复分支、无原生日志、无上游子进程或轮转配置。无自定义界面、设置、可翻译清单字段或界面截图对象；专名 Alma / Alma CLI 不翻译，用户错误由后端按 locale 切换。
+Go SDK 后端 `bin/alma-agent`，协商 `litheLogging:0`，由 Core 映射至 `plugins/io.github.xiaoyumuxi.alma-agent/host`，进程生命周期由宿主管理。失败只交 SDK 上报一次，取消不记录。无低频写操作、无降级或恢复分支、无原生日志、无上游子进程或轮转配置。无自定义界面、设置、可翻译清单字段或界面截图对象；专名 Alma / Alma CLI 不翻译，用户错误由后端按 locale 切换。
 
 | 操作 | 成功 | 失败类别（ERROR） |
 |---|---|---|
@@ -35,4 +41,4 @@ Go SDK 后端 `bin/alma-agent`，协商 `litheLogging:0`，由 Core 映射至 `p
 | `alma.sessions.scan`、`alma.sessions.read` | 高频静默 | `alma.invalidExport` 快照或请求无效，沿用原类别 |
 | 声明式 `alma tui` | 应由宿主代记 | 固定版 `diagnostics/src/plugin_operations.rs` 的 `CONTRIBUTIONS` 缺 Agent 终端尝试终态，不能在插件补写日志；需宿主通用扩展。启动成功、失败、取消未验。 |
 
-保留旧版终端能力，但由于该代记缺口和未完成的真实桌面验收，不作为已兼容的正式交付或市场发布。
+Agent 终端的启动结果仍没有宿主日志，真实桌面验收也未完成。

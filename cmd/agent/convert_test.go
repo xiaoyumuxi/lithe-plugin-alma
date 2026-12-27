@@ -10,7 +10,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"local.yaoyao/alma-agent/internal/usage"
+	"github.com/xiaoyumuxi/lithe-plugin-alma/internal/usage"
 )
 
 func source(t *testing.T, path string) []byte {
